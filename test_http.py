@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Интеграционный тест сервера; запускается в изолированной временной папке."""
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import tempfile
+import threading
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from perekin import make_handler
+
+def main():
+    with tempfile.TemporaryDirectory() as temp:
+        folder=Path(temp)
+        server=ThreadingHTTPServer(("127.0.0.1",0),make_handler(folder,"test-token"))
+        t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
+        host=f"http://127.0.0.1:{server.server_address[1]}/"
+        base=host+"test-token/"
+        def request(path, data=None, typ="application/octet-stream"):
+            return urlopen(Request(base+path,data=data,headers={"Content-Type":typ}),timeout=5)
+        def expect_error(path, code, data=None, typ="application/octet-stream",root=False):
+            try:
+                urlopen(Request((host if root else base)+path,data=data,headers={"Content-Type":typ}),timeout=5)
+                raise AssertionError(f"expected {code}: {path}")
+            except HTTPError as e: assert e.code==code,(e.code,code,path)
+        try:
+            assert "Перекинь" in request("").read().decode()
+            assert json.load(request("api/files"))==[]
+            expect_error("invalid/api/files",404,root=True)
+            expect_error("api/upload?name="+quote("../bad"),400,b"no")
+            expect_error("api/upload?name="+quote("wrong.txt"),415,b"no","text/plain")
+            original="Termux Lab — локальная передача.\n".encode()
+            name="Пример.txt"
+            path="api/upload?name="+quote(name)
+            with request(path,original) as res: assert res.status==201
+            assert json.load(request("api/files"))==[{"name":name,"size":len(original)}]
+            with request("download/"+quote(name)) as res:
+                assert res.read()==original
+                assert res.headers["Content-Disposition"].startswith("attachment;")
+            assert (folder/name).read_bytes()==original
+            expect_error(path,409,b"replace")
+            expect_error("download/"+quote("../bad"),404)
+            assert (folder/name).read_bytes()==original
+            # A zero-byte file is valid; secrets and unrelated symlinks are not shared.
+            assert request("api/upload?name=empty.txt",b"").status==201
+            (folder/".private").write_text("hidden")
+            (folder/"link.txt").symlink_to(folder/name)
+            assert {x["name"] for x in json.load(request("api/files"))}=={name,"empty.txt"}
+            expect_error("download/link.txt",404)
+            expect_error("download/.private",404)
+            print("PASS — upload/download exact bytes, file listing, empty file, invalid token, path traversal, overwrite, type rejection, hidden file and symlink protection.")
+        finally:
+            server.shutdown();server.server_close();t.join(timeout=3)
+if __name__=="__main__": main()
