@@ -130,30 +130,17 @@ def list_files(folder):
     return result
 
 def publish_upload(tmp, target):
-    """Publish a complete file without replacing an existing name.
+    """Atomically publish a complete file without replacing an existing name.
 
-    Caller holds the short publication lock. The private directory must not
-    be changed by other processes during publication.
+    Fail closed on filesystems without hard-link support.
     """
     link = getattr(os, "link", None)
-    if link is not None:
-        try:
-            link(tmp, target)
-            return
-        except NotImplementedError:
-            pass
-        except OSError as exc:
-            if exc.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EPERM, errno.EXDEV):
-                raise
-    # Android Python can omit os.link. Reserve the destination exclusively,
-    # then atomically replace our own reservation with the completed upload.
-    fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    if link is None:
+        raise OSError(errno.ENOTSUP, "Atomic no-overwrite publication unavailable")
     try:
-        os.close(fd)
-        os.replace(tmp, target)
-    except BaseException:
-        target.unlink(missing_ok=True)
-        raise
+        link(tmp, target)
+    except NotImplementedError as exc:
+        raise OSError(errno.ENOTSUP, "Atomic no-overwrite publication unavailable") from exc
 
 
 HEADER_TIMEOUT = 10.0
