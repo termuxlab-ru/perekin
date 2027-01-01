@@ -116,6 +116,19 @@ def main():
                         pass
                 assert req("api/files")[0]==200
             print("PASS — incomplete headers cannot hold a connection indefinitely")
+            # A zero transfer budget must stop before sending file bytes.
+            (folder/"deadline.bin").write_bytes(b"deadline")
+            with patch.object(perekin,"DOWNLOAD_TIMEOUT",0):
+                with urlopen(base+"download/deadline.bin",timeout=2) as response:
+                    assert response.status==200
+                    try:
+                        response.read()
+                    except http.client.IncompleteRead as exc:
+                        assert exc.partial==b""
+                    else:
+                        raise AssertionError("expired download completed")
+            assert req("download/deadline.bin")[1]==b"deadline"
+            print("PASS — expired download stops and subsequent download succeeds")
         finally:
             server.shutdown();server.server_close();t.join(timeout=3)
 
