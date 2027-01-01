@@ -4,6 +4,7 @@ import argparse
 import errno
 import hmac
 import hashlib
+import ipaddress
 import re
 import time
 import json
@@ -11,6 +12,9 @@ import os
 import secrets
 import shutil
 import socket
+import struct
+import subprocess
+import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -290,7 +294,7 @@ def make_handler(folder, token):
                         published=True
                     result=(201,{"name":name,"size":size,"sha256":actual})
             except FileExistsError: result=(409,{"error":"Файл уже существует"})
-            except TimeoutError: result=(408,{"error":"Превышено время загрузки"})
+            except (TimeoutError,socket.timeout): result=(408,{"error":"Превышено время загрузки"})
             except OSError: result=(400,{"error":"Не удалось записать файл"})
             finally:
                 try:
@@ -326,21 +330,85 @@ class LimitedHTTPServer(ThreadingHTTPServer):
             self.slots.release()
 
 
-def lan_ip():
+def lan_ipv4(value):
+    """Validate a concrete IPv4 address, not a wildcard or loopback."""
     try:
-        # UDP connect chooses a local interface, sends no application data.
-        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
-            s.connect(("192.0.2.1",9))
-            return s.getsockname()[0]
-    except OSError:
-        return "<IP смартфона в Wi-Fi>"
+        addr=ipaddress.IPv4Address(value)
+        if addr.is_loopback or addr.is_unspecified or addr.is_multicast or addr.is_reserved:
+            raise ValueError
+        return str(addr)
+    except ValueError:
+        raise argparse.ArgumentTypeError("Укажите IPv4 из настроек Wi-Fi, например 192.168.1.23")
+
+
+def interface_kind(name):
+    # Only common physical Wi-Fi / Ethernet names; never guess from default route.
+    if name.startswith(("wlan","wifi","wl","ap")): return "Wi-Fi"
+    if name.startswith(("eth","en")): return "LAN"
+    return None
+
+
+def interface_names():
+    try: return [name for _,name in socket.if_nameindex()]
+    except (AttributeError,OSError): return []
+
+
+def interface_ipv4(name):
+    # Linux/Android fallback if the ip command or netlink is blocked.
+    if not sys.platform.startswith(("linux","android")): return None
+    try:
+        import fcntl
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+            request=struct.pack("256s",name.encode()[:15])
+            flags=fcntl.ioctl(sock.fileno(),0x8913,request)  # SIOCGIFFLAGS
+            if not struct.unpack_from("H",flags,16)[0]&1: return None  # IFF_UP
+            result=fcntl.ioctl(sock.fileno(),0x8915,request)  # SIOCGIFADDR
+            return socket.inet_ntoa(result[20:24])
+    except (ImportError,OSError,ValueError): return None
+
+
+def lan_addresses():
+    """Find active Wi-Fi/Ethernet IPv4 addresses without consulting VPN routes."""
+    found=[]
+    def add(name,value):
+        if not interface_kind(name): return
+        try: value=lan_ipv4(value)
+        except argparse.ArgumentTypeError: return
+        if (name,value) not in found: found.append((name,value))
+    try:
+        result=subprocess.run(["ip","-o","-4","addr","show","up"],
+                              capture_output=True,text=True,timeout=2,check=False)
+        if result.returncode==0:
+            for line in result.stdout.splitlines():
+                match=re.match(r"^\d+:\s+(\S+)\s+inet\s+(\d+\.\d+\.\d+\.\d+)/",line)
+                if match: add(match[1].split("@",1)[0],match[2])
+    except (OSError,subprocess.SubprocessError): pass
+    # Android may deny listing interfaces; probe common Wi-Fi names directly.
+    names=dict.fromkeys(interface_names()+["wlan0","wlan1","ap0","eth0"])
+    for name in names:
+        if interface_kind(name) and not any(existing==name for existing,_ in found):
+            value=interface_ipv4(name)
+            if value: add(name,value)
+    found.sort(key=lambda pair: interface_kind(pair[0])!="Wi-Fi")
+    unique={}
+    for name,value in found: unique.setdefault(value,name)
+    return [(name,value) for value,name in unique.items()]
+
 
 def main():
     parser=argparse.ArgumentParser(description="Перекинь: файлы в доверенной локальной сети")
     parser.add_argument("--lan",action="store_true",help="Разрешить доступ по локальной сети, HTTP без шифрования")
+    parser.add_argument("--lan-ip",type=lan_ipv4,help="IPv4 телефона из настроек Wi-Fi (вместе с --lan)")
     parser.add_argument("--port",type=int,default=8765)
     parser.add_argument("--folder",type=Path,default=Path(__file__).resolve().parent/"shared")
     args=parser.parse_args()
+    if args.lan_ip:
+        if not args.lan: parser.error("--lan-ip требует --lan")
+        try:
+            with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as probe:
+                probe.bind((args.lan_ip,0))
+        except OSError:
+            parser.error("--lan-ip не назначен этому устройству; проверьте IPv4 в настройках Wi-Fi")
     args.folder.mkdir(parents=True,exist_ok=True)
     token=secrets.token_urlsafe(24)
     host="0.0.0.0" if args.lan else "127.0.0.1"
@@ -348,7 +416,17 @@ def main():
     actual_port=server.server_address[1]
     print(f"Перекинь • Termux Lab\nПапка: {args.folder.resolve()}\nЛокально: http://127.0.0.1:{actual_port}/{token}/",flush=True)
     if args.lan:
-        print(f"Wi-Fi: http://{lan_ip()}:{actual_port}/{token}/\nТолько доверенная сеть — HTTP без шифрования.",flush=True)
+        addresses=[("вручную",args.lan_ip)] if args.lan_ip else lan_addresses()
+        for name,value in addresses:
+            label=interface_kind(name) or "LAN"
+            print(f"{label} ({name}): http://{value}:{actual_port}/{token}/",flush=True)
+        if not addresses:
+            print("Wi-Fi IPv4 не определён. Откройте настройки Wi-Fi на этом телефоне, найдите IPv4 и перезапустите:",flush=True)
+            print(f"  python perekin.py --lan --lan-ip ВАШ_IP --port {actual_port}",flush=True)
+            print(f"Или замените WIFI_IP в ссылке: http://WIFI_IP:{actual_port}/{token}/",flush=True)
+        print("Другим устройствам нужна полная LAN/Wi-Fi ссылка. 127.0.0.1 работает только на этом телефоне.",flush=True)
+        print("Если соединения нет: проверьте одну сеть Wi-Fi, VPN и изоляцию клиентов роутера.",flush=True)
+        print("Только доверенная сеть — HTTP без шифрования.",flush=True)
     print("Остановить: Ctrl+C. После нового запуска ссылка изменится.",flush=True)
     try: server.serve_forever()
     except KeyboardInterrupt: pass

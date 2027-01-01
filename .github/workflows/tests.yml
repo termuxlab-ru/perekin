@@ -22,6 +22,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python test_http.py
       - run: python test_concurrency.py
+      - run: python test_lan.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
