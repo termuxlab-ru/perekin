@@ -10,4 +10,4 @@ Files persist in `shared/`; the secret URL changes on restart. Limits: 50 MiB pe
 
 ## Security and testing
 
-HTTP is unencrypted. Use only a trusted local network; never expose the port to the internet or share sensitive files. Anyone with the secret URL can upload and download. Run `python test_http.py` for the HTTP integration checks. Linux HTTP tests passed; Android and browser end-to-end testing remain pending. See [Russian instructions](README.md) and [security notes](SECURITY.md).
+HTTP is unencrypted. Use only a trusted local network; never expose the port to the internet or share sensitive files. Anyone with the secret URL can upload and download. Run `python test_http.py` for the HTTP integration checks. Linux and physical Android/Termux (Python 3.14) HTTP integration tests passed; two-device browser end-to-end testing remains pending. See [Russian instructions](README.md) and [security notes](SECURITY.md).
