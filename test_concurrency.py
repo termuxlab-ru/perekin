@@ -99,6 +99,20 @@ def main():
                 wait_for(lambda:not any(folder.glob(".upload-*")))
                 assert not (folder/"drip.bin").exists()
             print("PASS — total upload deadline releases temporary file")
+            # A client sending incomplete headers must release its connection slot.
+            with patch.object(perekin,"HEADER_TIMEOUT",0.30),patch.object(perekin,"IO_TIMEOUT",2):
+                with socket.create_connection((host,port),timeout=2) as trickle:
+                    trickle.sendall(b"GET /test-token/api/files HTTP/1.0\r\nX-Slow: ")
+                    for _ in range(5):
+                        time.sleep(0.09)
+                        try: trickle.sendall(b"x")
+                        except OSError: break
+                    try:
+                        assert trickle.recv(1)==b""
+                    except ConnectionResetError:
+                        pass
+                assert req("api/files")[0]==200
+            print("PASS — incomplete headers cannot hold a connection indefinitely")
         finally:
             server.shutdown();server.server_close();t.join(timeout=3)
 
