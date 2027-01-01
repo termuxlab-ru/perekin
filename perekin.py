@@ -110,10 +110,21 @@ async function download(item,url){
     setStatus('Скачивание и проверка: '+item.name);
     const r=await fetch(url,{cache:'no-store'});if(!r.ok)throw Error('Ошибка скачивания');
     const expected=r.headers.get('X-Content-SHA256');if(!expected||!(/^[a-f0-9]{64}$/.test(expected)))throw Error('Сервер не вернул SHA-256');
-    const bytes=await r.arrayBuffer(),computed=await sha256(bytes);
-    if(bytes.byteLength!==item.size||computed!==expected||(hashes.has(item.name)&&hashes.get(item.name)!==computed))throw Error('SHA-256 или размер не совпадает; файл не сохранён');
+    const state=sha256State(),parts=[];let received=0;
+    if(!r.body)throw Error('Поток скачивания недоступен');
+    const reader=r.body.getReader();
+    try{
+      while(true){
+        const {done,value}=await reader.read();if(done)break;
+        received+=value.byteLength;
+        if(received>item.size||received>52428800)throw Error('Превышен ожидаемый размер файла');
+        state.update(value);parts.push(value);
+      }
+    }finally{await reader.cancel().catch(()=>{});reader.releaseLock()}
+    const computed=state.finish();
+    if(received!==item.size||computed!==expected||(hashes.has(item.name)&&hashes.get(item.name)!==computed))throw Error('SHA-256 или размер не совпадает; файл не сохранён');
     hashes.set(item.name,computed);
-    const objectUrl=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
+    const objectUrl=URL.createObjectURL(new Blob(parts,{type:'application/octet-stream'}));
     const a=document.createElement('a');a.href=objectUrl;a.download=item.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(objectUrl),30000);
     await refresh();setStatus('✓ SHA-256 совпадает. Сравните с хешем исходника на отправителе.');
   }catch(e){setStatus(e.message,true)}finally{busy=false;drop.disabled=false}
