@@ -29,7 +29,7 @@ def main():
         base=f"http://{host}:{port}/test-token/"
         def req(path,data=None,sha=None):
             headers={"Content-Type":"application/octet-stream"}
-            if sha is not None: headers["X-Content-SHA256"]=sha
+            if data is not None: headers["X-Content-SHA256"]=sha if sha is not None else hashlib.sha256(data).hexdigest()
             try:
                 with urlopen(Request(base+path,data=data,headers=headers),timeout=2) as res:
                     return res.status,res.read(),res.headers
@@ -39,7 +39,7 @@ def main():
             sock=socket.create_connection((host,port),timeout=2)
             sock.sendall((f"POST /test-token/api/upload?name={name} HTTP/1.0\r\n"
                           f"Host: {host}\r\nContent-Type: application/octet-stream\r\n"
-                          f"Content-Length: {size}\r\n\r\n").encode()+first)
+                          f"X-Content-SHA256: {hashlib.sha256(b'abcdefgh').hexdigest()}\r\nContent-Length: {size}\r\n\r\n").encode()+first)
             wait_for(lambda:any(folder.glob(".upload-*")))
             return sock
         try:
