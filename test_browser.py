@@ -14,7 +14,7 @@ from perekin import LimitedHTTPServer, make_handler
 def main():
     with tempfile.TemporaryDirectory() as temp:
         root=Path(temp);shared=root/"shared";shared.mkdir()
-        original=root/"sample.bin";original.write_bytes(bytes(range(256))*257)
+        original=root/"sample.bin";original.write_bytes(bytes(range(256))*16385)
         digest=hashlib.sha256(original.read_bytes()).hexdigest()
         server=LimitedHTTPServer(("127.0.0.1",0),make_handler(shared,"browser-test"))
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
@@ -28,11 +28,14 @@ def main():
                 for context in (sender,receiver):
                     context.add_init_script("Object.defineProperty(window.crypto,'subtle',{value:undefined});")
                 page=sender.new_page();page.goto(url)
+                page.evaluate("""() => { const original=Blob.prototype.arrayBuffer; window.maxHashRead=0; Blob.prototype.arrayBuffer=function(){window.maxHashRead=Math.max(window.maxHashRead,this.size);return original.call(this)} }""")
                 page.locator("#picker").set_input_files(original)
-                expect(page.locator("#status")).to_contain_text("передано и проверено SHA-256: 1",timeout=15000)
+                expect(page.locator("#status")).to_contain_text("передано и проверено SHA-256: 1",timeout=60000)
                 expect(page.locator(".hash")).to_contain_text(digest)
+                assert page.evaluate("window.maxHashRead")==1048576
+                print("PASS — maximum explicit upload hash read: 1 MiB")
                 other=receiver.new_page();other.goto(url)
-                with other.expect_download(timeout=15000) as info:
+                with other.expect_download(timeout=60000) as info:
                     other.get_by_role("link",name="Скачать").click()
                 download=info.value
                 dest=root/"received.bin";download.save_as(dest)
