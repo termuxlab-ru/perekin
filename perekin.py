@@ -12,6 +12,7 @@ import os
 import secrets
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -38,7 +39,7 @@ footer{font-size:12px;color:#a8bcb2;margin-top:25px;line-height:1.6}button{font:
 <button type="button" class="drop" id="drop"><span><span class="upload-icon">↑</span><strong>Выберите или перетащите файл</strong><small>До 50 МиБ на файл • проверка SHA-256</small></span></button>
 <input type="file" id="picker" hidden multiple><div class="status" id="status" role="status" aria-live="polite"></div>
 <div class="section"><h2>Файлы для обмена</h2><span class="count" id="count"></span></div><div class="files" id="files"></div>
-<footer>Ссылка действует, пока работает сервер. Используйте только свою доверенную локальную сеть: соединение HTTP не шифруется.</footer></main>
+<footer>Ссылка действует, пока работает сервер. Используйте доверенную локальную сеть. HTTP не шифруется; HTTPS требует доверенного сертификата.</footer></main>
 <script>
 const status=document.querySelector('#status'), picker=document.querySelector('#picker'),drop=document.querySelector('#drop'),files=document.querySelector('#files');
 const base=location.pathname.endsWith('/')?location.pathname:location.pathname+'/';
@@ -337,6 +338,7 @@ def make_handler(folder, token):
 class LimitedHTTPServer(ThreadingHTTPServer):
     """Bound handler threads; close excess connections without queueing work."""
     def __init__(self,*args,**kwargs):
+        self.tls_context=kwargs.pop('tls_context',None)
         self.slots=threading.BoundedSemaphore(MAX_CONNECTIONS)
         super().__init__(*args,**kwargs)
 
@@ -352,6 +354,14 @@ class LimitedHTTPServer(ThreadingHTTPServer):
 
     def process_request_thread(self,request,address):
         try:
+            if self.tls_context is not None:
+                request.settimeout(HEADER_TIMEOUT)
+                try:
+                    request=self.tls_context.wrap_socket(request,server_side=True,do_handshake_on_connect=False)
+                    request.do_handshake()
+                except OSError:
+                    self.shutdown_request(request)
+                    return
             super().process_request_thread(request,address)
         finally:
             self.slots.release()
@@ -428,7 +438,17 @@ def main():
     parser.add_argument("--lan-ip",type=lan_ipv4,help="IPv4 телефона из настроек Wi-Fi (вместе с --lan)")
     parser.add_argument("--port",type=int,default=8765)
     parser.add_argument("--folder",type=Path,default=Path(__file__).resolve().parent/"shared")
+    parser.add_argument("--tls-cert",type=Path,help="PEM certificate chain for HTTPS")
+    parser.add_argument("--tls-key",type=Path,help="PEM private key for HTTPS")
     args=parser.parse_args()
+    if bool(args.tls_cert)!=bool(args.tls_key): parser.error("--tls-cert и --tls-key нужны вместе")
+    tls=None
+    if args.tls_cert:
+        tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version=ssl.TLSVersion.TLSv1_2
+        try: tls.load_cert_chain(str(args.tls_cert),str(args.tls_key))
+        except (OSError,ValueError) as exc: parser.error(f"TLS: {exc}")
+    scheme="https" if tls else "http"
     if args.lan_ip:
         if not args.lan: parser.error("--lan-ip требует --lan")
         try:
@@ -442,21 +462,22 @@ def main():
     if args.lan and not addresses:
         parser.error("Wi-Fi IPv4 не определён; укажите --lan-ip")
     host = addresses[0][1] if args.lan else "127.0.0.1"
-    server=LimitedHTTPServer((host,args.port),make_handler(args.folder.resolve(),token))
+    server=LimitedHTTPServer((host,args.port),make_handler(args.folder.resolve(),token),tls_context=tls)
     actual_port=server.server_address[1]
-    print(f"Перекинь • Termux Lab\nПапка: {args.folder.resolve()}\nСсылка: http://{host}:{actual_port}/{token}/",flush=True)
+    print(f"Перекинь • Termux Lab\nПапка: {args.folder.resolve()}\nСсылка: {scheme}://{host}:{actual_port}/{token}/",flush=True)
     if args.lan:
         addresses=addresses[:1]
         for name,value in addresses:
             label=interface_kind(name) or "LAN"
-            print(f"{label} ({name}): http://{value}:{actual_port}/{token}/",flush=True)
+            print(f"{label} ({name}): {scheme}://{value}:{actual_port}/{token}/",flush=True)
         if not addresses:
             print("Wi-Fi IPv4 не определён. Откройте настройки Wi-Fi на этом телефоне, найдите IPv4 и перезапустите:",flush=True)
             print(f"  python perekin.py --lan --lan-ip ВАШ_IP --port {actual_port}",flush=True)
-            print(f"Или замените WIFI_IP в ссылке: http://WIFI_IP:{actual_port}/{token}/",flush=True)
+            print(f"Или замените WIFI_IP в ссылке: {scheme}://WIFI_IP:{actual_port}/{token}/",flush=True)
         print("Другим устройствам нужна полная LAN/Wi-Fi ссылка. 127.0.0.1 работает только на этом телефоне.",flush=True)
         print("Если соединения нет: проверьте одну сеть Wi-Fi, VPN и изоляцию клиентов роутера.",flush=True)
-        print("Только доверенная сеть — HTTP без шифрования.",flush=True)
+        if not tls: print("Только доверенная сеть — HTTP без шифрования.",flush=True)
+        else: print("HTTPS: клиент должен доверять сертификату и проверять имя/IP.",flush=True)
     print("Остановить: Ctrl+C. После нового запуска ссылка изменится.",flush=True)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
