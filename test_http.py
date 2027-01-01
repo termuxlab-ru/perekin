@@ -2,6 +2,9 @@
 """Интеграционный тест сервера; запускается в изолированной временной папке."""
 from http.server import ThreadingHTTPServer
 import hashlib
+import ssl
+import subprocess
+from perekin import LimitedHTTPServer
 import json
 import os
 from unittest.mock import patch
@@ -97,6 +100,37 @@ def test_atomic_publication():
     print("PASS — atomic publication, collision protection and fail-closed storage")
 
 
+def test_https():
+    with tempfile.TemporaryDirectory() as temp:
+        root=Path(temp); folder=root/"shared"; folder.mkdir()
+        cert=root/"cert.pem"; key=root/"key.pem"
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes",
+                        "-days","1","-subj","/CN=localhost","-addext",
+                        "subjectAltName=IP:127.0.0.1","-keyout",str(key),
+                        "-out",str(cert)],check=True,stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL,timeout=30)
+        tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version=ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(str(cert),str(key))
+        client=ssl.create_default_context(cafile=str(cert))
+        server=LimitedHTTPServer(("127.0.0.1",0),make_handler(folder,"tls-test"),tls_context=tls)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        base=f"https://127.0.0.1:{server.server_address[1]}/tls-test/"
+        data=b"verified HTTPS transfer"; digest=hashlib.sha256(data).hexdigest()
+        try:
+            request=Request(base+"api/upload?name=tls.bin",data=data,headers={
+                "Content-Type":"application/octet-stream","X-Content-SHA256":digest})
+            with urlopen(request,context=client,timeout=5) as response:
+                assert response.status==201
+            with urlopen(base+"download/tls.bin",context=client,timeout=5) as response:
+                assert response.read()==data
+                assert response.headers["X-Content-SHA256"]==digest
+            assert (folder/"tls.bin").read_bytes()==data
+            print("PASS — trusted TLS certificate and HTTPS upload/download integrity")
+        finally:
+            server.shutdown();server.server_close();thread.join(timeout=3)
+
 if __name__=="__main__":
     main()
     test_atomic_publication()
+    test_https()
