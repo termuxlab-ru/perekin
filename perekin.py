@@ -130,17 +130,27 @@ def list_files(folder):
     return result
 
 def publish_upload(tmp, target):
-    """Atomically publish a complete file without replacing an existing name.
-
-    Fail closed on filesystems without hard-link support.
-    """
+    """Publish atomically without replacing an existing destination."""
+    import ctypes
     link = getattr(os, "link", None)
-    if link is None:
+    if link is not None:
+        try:
+            link(tmp, target)
+            return
+        except NotImplementedError:
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EPERM, errno.EXDEV):
+                raise
+    fn = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if fn is None:
         raise OSError(errno.ENOTSUP, "Atomic no-overwrite publication unavailable")
-    try:
-        link(tmp, target)
-    except NotImplementedError as exc:
-        raise OSError(errno.ENOTSUP, "Atomic no-overwrite publication unavailable") from exc
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                   ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    if fn(-100, os.fsencode(tmp), -100, os.fsencode(target), 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(target))
 
 
 HEADER_TIMEOUT = 10.0
