@@ -5,6 +5,7 @@ import io
 import tempfile
 import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import perekin
@@ -45,13 +46,28 @@ class LanTests(unittest.TestCase):
              patch('sys.argv', ['perekin.py','--lan','--port','0','--folder',folder]), \
              patch('perekin.lan_addresses', return_value=[]), \
              patch('perekin.LimitedHTTPServer.serve_forever'), \
-             contextlib.redirect_stdout(io.StringIO()) as output:
+             contextlib.redirect_stderr(io.StringIO()) as output, \
+             self.assertRaises(SystemExit) as error:
             perekin.main()
         lines=output.getvalue()
         self.assertIn('Wi-Fi IPv4 не определён',lines)
-        self.assertIn('--lan-ip ВАШ_IP',lines)
-        self.assertIn('http://127.0.0.1:',lines)
-        self.assertIn('http://WIFI_IP:',lines)
+        self.assertIn('--lan-ip',lines)
+        self.assertEqual(error.exception.code,2)
+
+    def test_tls_credentials_inside_shared_folder_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); shared=root/"shared"; shared.mkdir()
+            outside=root/"outside.pem"; outside.touch()
+            inside=shared/"inside.pem"; inside.touch()
+            alias=root/"alias.pem"; alias.symlink_to(inside)
+            for cert,key in [(outside,inside),(inside,outside),(outside,alias)]:
+                with self.subTest(cert=cert,key=key), \
+                     patch('sys.argv',['perekin.py','--folder',str(shared),'--tls-cert',str(cert),'--tls-key',str(key)]), \
+                     contextlib.redirect_stderr(io.StringIO()) as output, \
+                     self.assertRaises(SystemExit) as error:
+                    perekin.main()
+                self.assertEqual(error.exception.code,2)
+                self.assertIn("must be outside the shared folder",output.getvalue())
 
     def test_cli_rejects_manual_address_without_lan(self):
         with patch('sys.argv',['perekin.py','--lan-ip','192.168.1.23']), \

@@ -12,6 +12,7 @@ import os
 import secrets
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -38,7 +39,7 @@ footer{font-size:12px;color:#a8bcb2;margin-top:25px;line-height:1.6}button{font:
 <button type="button" class="drop" id="drop"><span><span class="upload-icon">↑</span><strong>Выберите или перетащите файл</strong><small>До 50 МиБ на файл • проверка SHA-256</small></span></button>
 <input type="file" id="picker" hidden multiple><div class="status" id="status" role="status" aria-live="polite"></div>
 <div class="section"><h2>Файлы для обмена</h2><span class="count" id="count"></span></div><div class="files" id="files"></div>
-<footer>Ссылка действует, пока работает сервер. Используйте только свою доверенную локальную сеть: соединение HTTP не шифруется.</footer></main>
+<footer>Ссылка действует, пока работает сервер. Используйте доверенную локальную сеть. HTTP не шифруется; HTTPS требует доверенного сертификата.</footer></main>
 <script>
 const status=document.querySelector('#status'), picker=document.querySelector('#picker'),drop=document.querySelector('#drop'),files=document.querySelector('#files');
 const base=location.pathname.endsWith('/')?location.pathname:location.pathname+'/';
@@ -46,12 +47,9 @@ let busy=false;
 const hashes=new Map();
 // SHA-256 fallback for plain HTTP LAN addresses, where Web Crypto may not be
 // available. Constants and operations follow FIPS 180-4; no external libraries.
-function sha256Fallback(input){
+function sha256State(){
   const k=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
   const h=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
-  const bytes=new Uint8Array(input), whole=Math.floor(bytes.length/64)*64;
-  const tail=new Uint8Array(bytes.length-whole<56?64:128);tail.set(bytes.subarray(whole));tail[bytes.length-whole]=128;
-  const len=bytes.length*8, tv=new DataView(tail.buffer);tv.setUint32(tail.length-8,Math.floor(len/4294967296));tv.setUint32(tail.length-4,len>>>0);
   const w=new Uint32Array(64), rotr=(x,n)=>(x>>>n)|(x<<(32-n));
   function block(b,off){
     for(let i=0;i<16;i++){const j=off+4*i;w[i]=(b[j]<<24)|(b[j+1]<<16)|(b[j+2]<<8)|b[j+3]}
@@ -60,9 +58,41 @@ function sha256Fallback(input){
     for(let i=0;i<64;i++){const t1=(j+(rotr(e,6)^rotr(e,11)^rotr(e,25))+((e&f)^(~e&g))+k[i]+w[i])>>>0,t2=((rotr(a,2)^rotr(a,13)^rotr(a,22))+((a&b0)^(a&c)^(b0&c)))>>>0;j=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b0;b0=a;a=(t1+t2)>>>0}
     h[0]+=a;h[1]+=b0;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=j;
   }
-  for(let i=0;i<whole;i+=64)block(bytes,i);
-  for(let i=0;i<tail.length;i+=64)block(tail,i);
-  return Array.from(h,x=>x.toString(16).padStart(8,'0')).join('');
+  let total=0, used=0;
+  const pending=new Uint8Array(64);
+  return {
+    update(input){
+      const bytes=new Uint8Array(input);total+=bytes.length;
+      let i=0;
+      if(used){
+        const n=Math.min(64-used,bytes.length);
+        pending.set(bytes.subarray(0,n),used);used+=n;i=n;
+        if(used===64){block(pending,0);used=0}
+      }
+      for(;i+64<=bytes.length;i+=64)block(bytes,i);
+      if(i<bytes.length){pending.set(bytes.subarray(i),0);used=bytes.length-i}
+    },
+    finish(){
+      const tail=new Uint8Array(used<56?64:128);
+      tail.set(pending.subarray(0,used));tail[used]=128;
+      const len=total*8,tv=new DataView(tail.buffer);
+      tv.setUint32(tail.length-8,Math.floor(len/4294967296));
+      tv.setUint32(tail.length-4,len>>>0);
+      for(let i=0;i<tail.length;i+=64)block(tail,i);
+      return Array.from(h,x=>x.toString(16).padStart(8,'0')).join('');
+    }
+  };
+}
+function sha256Fallback(input){
+  const state=sha256State();state.update(input);return state.finish();
+}
+async function sha256File(file){
+  const state=sha256State(),chunk=1024*1024;
+  for(let i=0;i<file.size;i+=chunk){
+    state.update(await file.slice(i,i+chunk).arrayBuffer());
+    await new Promise(resolve=>setTimeout(resolve,0));
+  }
+  return state.finish();
 }
 async function sha256(buffer){
   if(window.crypto&&window.crypto.subtle){
@@ -80,10 +110,21 @@ async function download(item,url){
     setStatus('Скачивание и проверка: '+item.name);
     const r=await fetch(url,{cache:'no-store'});if(!r.ok)throw Error('Ошибка скачивания');
     const expected=r.headers.get('X-Content-SHA256');if(!expected||!(/^[a-f0-9]{64}$/.test(expected)))throw Error('Сервер не вернул SHA-256');
-    const bytes=await r.arrayBuffer(),computed=await sha256(bytes);
-    if(bytes.byteLength!==item.size||computed!==expected||(hashes.has(item.name)&&hashes.get(item.name)!==computed))throw Error('SHA-256 или размер не совпадает; файл не сохранён');
+    const state=sha256State(),parts=[];let received=0;
+    if(!r.body)throw Error('Поток скачивания недоступен');
+    const reader=r.body.getReader();
+    try{
+      while(true){
+        const {done,value}=await reader.read();if(done)break;
+        received+=value.byteLength;
+        if(received>item.size||received>52428800)throw Error('Превышен ожидаемый размер файла');
+        state.update(value);parts.push(value);
+      }
+    }finally{await reader.cancel().catch(()=>{});reader.releaseLock()}
+    const computed=state.finish();
+    if(received!==item.size||computed!==expected||(hashes.has(item.name)&&hashes.get(item.name)!==computed))throw Error('SHA-256 или размер не совпадает; файл не сохранён');
     hashes.set(item.name,computed);
-    const objectUrl=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
+    const objectUrl=URL.createObjectURL(new Blob(parts,{type:'application/octet-stream'}));
     const a=document.createElement('a');a.href=objectUrl;a.download=item.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(objectUrl),30000);
     await refresh();setStatus('✓ SHA-256 совпадает. Сравните с хешем исходника на отправителе.');
   }catch(e){setStatus(e.message,true)}finally{busy=false;drop.disabled=false}
@@ -95,7 +136,7 @@ async function upload(items){
       if(file.size>52428800){errors.push(file.name+': больше 50 МиБ');continue}
       setStatus('SHA-256 и передача: '+file.name);
       try{
-        const expected=await sha256(await file.arrayBuffer());
+        const expected=await sha256File(file);
         const r=await fetch(base+'api/upload?name='+encodeURIComponent(file.name),{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Content-SHA256':expected},body:file});
         const data=await r.json();if(!r.ok)throw Error(data.error||'Ошибка передачи');
         if(data.sha256!==expected||data.size!==file.size)throw Error('Сервер не подтвердил SHA-256');
@@ -114,6 +155,7 @@ MAX_FILES = 500
 MAX_ACTIVE_UPLOADS = 8
 MAX_CONNECTIONS = 32
 BODY_TIMEOUT = 120
+DOWNLOAD_TIMEOUT = 120
 IO_TIMEOUT = 30
 
 def valid_name(value):
@@ -129,11 +171,8 @@ def list_files(folder):
     return result
 
 def publish_upload(tmp, target):
-    """Publish a complete file without replacing an existing name.
-
-    Caller holds the short publication lock. The private directory must not
-    be changed by other processes during publication.
-    """
+    """Publish atomically without replacing an existing destination."""
+    import ctypes
     link = getattr(os, "link", None)
     if link is not None:
         try:
@@ -144,18 +183,43 @@ def publish_upload(tmp, target):
         except OSError as exc:
             if exc.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EPERM, errno.EXDEV):
                 raise
-    # Android Python can omit os.link. Reserve the destination exclusively,
-    # then atomically replace our own reservation with the completed upload.
-    fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    fn = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if fn is None:
+        raise OSError(errno.ENOTSUP, "Atomic no-overwrite publication unavailable")
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                   ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    if fn(-100, os.fsencode(tmp), -100, os.fsencode(target), 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(target))
+
+
+HEADER_TIMEOUT = 10.0
+
+
+def acquire_upload_storage(folder):
+    """Lock a private staging directory before removing abandoned uploads."""
+    import fcntl
+    staging = folder / ".perekin-staging-v1"
+    staging.mkdir(mode=0o700, exist_ok=True)
+    if staging.is_symlink() or not staging.is_dir():
+        raise OSError("Invalid staging directory")
+    fd = os.open(staging / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
-        os.close(fd)
-        os.replace(tmp, target)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for entry in staging.iterdir():
+            if re.fullmatch(r"\.upload-[a-z0-9_]{8}", entry.name) and not entry.is_symlink() and entry.is_file():
+                entry.unlink()
+        return staging, fd
     except BaseException:
-        target.unlink(missing_ok=True)
+        os.close(fd)
         raise
 
 
-def make_handler(folder, token):
+def make_handler(folder, token, staging=None):
+    if staging is None:
+        staging = folder
+
     lock = threading.Lock()
     reserved = {}  # name -> declared size; accounts for unpublished uploads
     class Handler(BaseHTTPRequestHandler):
@@ -163,6 +227,30 @@ def make_handler(folder, token):
         def setup(self):
             super().setup()
             self.connection.settimeout(IO_TIMEOUT)
+        def handle_one_request(self):
+            # A socket idle timeout alone does not bound a trickling header.
+            # Shut down the connection if the entire header phase exceeds its budget.
+            done = threading.Event()
+            def expire():
+                if not done.is_set():
+                    try: self.connection.shutdown(socket.SHUT_RDWR)
+                    except OSError: pass
+            timer = threading.Timer(HEADER_TIMEOUT, expire)
+            timer.daemon = True
+            self._header_done = done
+            timer.start()
+            try:
+                super().handle_one_request()
+            finally:
+                done.set()
+                timer.cancel()
+
+        def parse_request(self):
+            try:
+                return super().parse_request()
+            finally:
+                self._header_done.set()
+
         def log_message(self, fmt, *args):
             pass  # Не выводить приватную ссылку в журнал.
         def send(self, code, payload, typ="application/json; charset=utf-8", extra=()):
@@ -214,9 +302,18 @@ def make_handler(folder, token):
                 with stream as f:
                     try:
                         size=os.fstat(f.fileno()).st_size
+                        deadline=time.monotonic()+DOWNLOAD_TIMEOUT
                         digest=hashlib.sha256()
-                        for chunk in iter(lambda: f.read(64*1024),b""):
+                        remaining=size
+                        while remaining:
+                            if time.monotonic()>=deadline:
+                                return self.send(408,{"error":"Превышено время скачивания"})
+                            chunk=f.read(min(64*1024,remaining))
+                            if not chunk: raise OSError("File changed during hashing")
                             digest.update(chunk)
+                            remaining-=len(chunk)
+                        if time.monotonic()>=deadline:
+                            return self.send(408,{"error":"Превышено время скачивания"})
                         f.seek(0)
                     except OSError:
                         return self.send(500,{"error":"Не удалось прочитать файл"})
@@ -230,8 +327,17 @@ def make_handler(folder, token):
                         self.send_header("Cache-Control","no-store")
                         self.send_header("X-Content-Type-Options","nosniff")
                         self.send_header("Referrer-Policy","no-referrer")
+                        self.connection.settimeout(min(IO_TIMEOUT,max(0.001,deadline-time.monotonic())))
                         self.end_headers()
-                        shutil.copyfileobj(f,self.wfile,64*1024)
+                        remaining=size
+                        while remaining:
+                            budget=deadline-time.monotonic()
+                            if budget<=0: raise TimeoutError("Download deadline exceeded")
+                            chunk=f.read(min(64*1024,remaining))
+                            if not chunk: break
+                            self.connection.settimeout(min(IO_TIMEOUT,budget))
+                            self.wfile.write(chunk)
+                            remaining-=len(chunk)
                     except OSError:
                         return
                 return
@@ -250,7 +356,7 @@ def make_handler(folder, token):
             size=int(lengths[0])
             if size<0 or size>MAX_FILE: return self.send(413,{"error":"Максимум 50 МиБ"})
             expected=self.headers.get("X-Content-SHA256")
-            if expected is not None and not re.fullmatch(r"[a-fA-F0-9]{64}",expected):
+            if expected is None or not re.fullmatch(r"[a-fA-F0-9]{64}",expected):
                 return self.send(400,{"error":"Некорректный SHA-256"})
             # Reserve name, file count and bytes atomically. Never read or write
             # to the network while holding this lock.
@@ -274,7 +380,7 @@ def make_handler(folder, token):
             try:
                 digest=hashlib.sha256()
                 deadline=time.monotonic()+BODY_TIMEOUT
-                with tempfile.NamedTemporaryFile(dir=folder,prefix=".upload-",delete=False) as f:
+                with tempfile.NamedTemporaryFile(dir=staging,prefix=".upload-",delete=False) as f:
                     tmp=Path(f.name);remaining=size
                     while remaining:
                         budget=deadline-time.monotonic()
@@ -285,7 +391,7 @@ def make_handler(folder, token):
                         if not chunk: raise IOError("Неполная загрузка")
                         f.write(chunk);digest.update(chunk);remaining-=len(chunk)
                 actual=digest.hexdigest()
-                if expected is not None and not hmac.compare_digest(expected.lower(),actual):
+                if not hmac.compare_digest(expected.lower(),actual):
                     result=(422,{"error":"SHA-256 не совпадает"})
                 else:
                     with lock:
@@ -310,6 +416,7 @@ def make_handler(folder, token):
 class LimitedHTTPServer(ThreadingHTTPServer):
     """Bound handler threads; close excess connections without queueing work."""
     def __init__(self,*args,**kwargs):
+        self.tls_context=kwargs.pop('tls_context',None)
         self.slots=threading.BoundedSemaphore(MAX_CONNECTIONS)
         super().__init__(*args,**kwargs)
 
@@ -325,6 +432,14 @@ class LimitedHTTPServer(ThreadingHTTPServer):
 
     def process_request_thread(self,request,address):
         try:
+            if self.tls_context is not None:
+                request.settimeout(HEADER_TIMEOUT)
+                try:
+                    request=self.tls_context.wrap_socket(request,server_side=True,do_handshake_on_connect=False)
+                    request.do_handshake()
+                except OSError:
+                    self.shutdown_request(request)
+                    return
             super().process_request_thread(request,address)
         finally:
             self.slots.release()
@@ -401,7 +516,21 @@ def main():
     parser.add_argument("--lan-ip",type=lan_ipv4,help="IPv4 телефона из настроек Wi-Fi (вместе с --lan)")
     parser.add_argument("--port",type=int,default=8765)
     parser.add_argument("--folder",type=Path,default=Path(__file__).resolve().parent/"shared")
+    parser.add_argument("--tls-cert",type=Path,help="PEM certificate chain for HTTPS")
+    parser.add_argument("--tls-key",type=Path,help="PEM private key for HTTPS")
     args=parser.parse_args()
+    if bool(args.tls_cert)!=bool(args.tls_key): parser.error("--tls-cert и --tls-key нужны вместе")
+    tls=None
+    if args.tls_cert:
+        shared=args.folder.resolve()
+        for credential in (args.tls_cert,args.tls_key):
+            if shared in credential.resolve().parents or credential.resolve()==shared:
+                parser.error("TLS certificate and key must be outside the shared folder")
+        tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version=ssl.TLSVersion.TLSv1_2
+        try: tls.load_cert_chain(str(args.tls_cert),str(args.tls_key))
+        except (OSError,ValueError) as exc: parser.error(f"TLS: {exc}")
+    scheme="https" if tls else "http"
     if args.lan_ip:
         if not args.lan: parser.error("--lan-ip требует --lan")
         try:
@@ -411,26 +540,39 @@ def main():
             parser.error("--lan-ip не назначен этому устройству; проверьте IPv4 в настройках Wi-Fi")
     args.folder.mkdir(parents=True,exist_ok=True)
     token=secrets.token_urlsafe(24)
-    host="0.0.0.0" if args.lan else "127.0.0.1"
-    server=LimitedHTTPServer((host,args.port),make_handler(args.folder.resolve(),token))
+    addresses = [("вручную", args.lan_ip)] if args.lan_ip else (lan_addresses() if args.lan else [])
+    if args.lan and not addresses:
+        parser.error("Wi-Fi IPv4 не определён; укажите --lan-ip")
+    host = addresses[0][1] if args.lan else "127.0.0.1"
+    try: staging, storage_fd = acquire_upload_storage(args.folder.resolve())
+    except (OSError, ImportError) as exc: parser.error(f"Хранилище загрузок: {exc}")
+    try:
+        server=LimitedHTTPServer((host,args.port),make_handler(args.folder.resolve(),token,staging),tls_context=tls)
+        server.daemon_threads=False
+    except BaseException:
+        os.close(storage_fd)
+        raise
     actual_port=server.server_address[1]
-    print(f"Перекинь • Termux Lab\nПапка: {args.folder.resolve()}\nЛокально: http://127.0.0.1:{actual_port}/{token}/",flush=True)
+    print(f"Перекинь • Termux Lab\nПапка: {args.folder.resolve()}\nСсылка: {scheme}://{host}:{actual_port}/{token}/",flush=True)
     if args.lan:
-        addresses=[("вручную",args.lan_ip)] if args.lan_ip else lan_addresses()
+        addresses=addresses[:1]
         for name,value in addresses:
             label=interface_kind(name) or "LAN"
-            print(f"{label} ({name}): http://{value}:{actual_port}/{token}/",flush=True)
+            print(f"{label} ({name}): {scheme}://{value}:{actual_port}/{token}/",flush=True)
         if not addresses:
             print("Wi-Fi IPv4 не определён. Откройте настройки Wi-Fi на этом телефоне, найдите IPv4 и перезапустите:",flush=True)
             print(f"  python perekin.py --lan --lan-ip ВАШ_IP --port {actual_port}",flush=True)
-            print(f"Или замените WIFI_IP в ссылке: http://WIFI_IP:{actual_port}/{token}/",flush=True)
+            print(f"Или замените WIFI_IP в ссылке: {scheme}://WIFI_IP:{actual_port}/{token}/",flush=True)
         print("Другим устройствам нужна полная LAN/Wi-Fi ссылка. 127.0.0.1 работает только на этом телефоне.",flush=True)
         print("Если соединения нет: проверьте одну сеть Wi-Fi, VPN и изоляцию клиентов роутера.",flush=True)
-        print("Только доверенная сеть — HTTP без шифрования.",flush=True)
+        if not tls: print("Только доверенная сеть — HTTP без шифрования.",flush=True)
+        else: print("HTTPS: клиент должен доверять сертификату и проверять имя/IP.",flush=True)
     print("Остановить: Ctrl+C. После нового запуска ссылка изменится.",flush=True)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
-    finally: server.server_close()
+    finally:
+        try: server.server_close()
+        finally: os.close(storage_fd)
 
 if __name__=="__main__":
     main()

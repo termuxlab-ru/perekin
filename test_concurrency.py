@@ -4,6 +4,9 @@ import hashlib
 import http.client
 import json
 import socket
+import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -29,7 +32,7 @@ def main():
         base=f"http://{host}:{port}/test-token/"
         def req(path,data=None,sha=None):
             headers={"Content-Type":"application/octet-stream"}
-            if sha is not None: headers["X-Content-SHA256"]=sha
+            if data is not None: headers["X-Content-SHA256"]=sha if sha is not None else hashlib.sha256(data).hexdigest()
             try:
                 with urlopen(Request(base+path,data=data,headers=headers),timeout=2) as res:
                     return res.status,res.read(),res.headers
@@ -39,7 +42,7 @@ def main():
             sock=socket.create_connection((host,port),timeout=2)
             sock.sendall((f"POST /test-token/api/upload?name={name} HTTP/1.0\r\n"
                           f"Host: {host}\r\nContent-Type: application/octet-stream\r\n"
-                          f"Content-Length: {size}\r\n\r\n").encode()+first)
+                          f"X-Content-SHA256: {hashlib.sha256(b'abcdefgh').hexdigest()}\r\nContent-Length: {size}\r\n\r\n").encode()+first)
             wait_for(lambda:any(folder.glob(".upload-*")))
             return sock
         try:
@@ -99,7 +102,65 @@ def main():
                 wait_for(lambda:not any(folder.glob(".upload-*")))
                 assert not (folder/"drip.bin").exists()
             print("PASS — total upload deadline releases temporary file")
+            # A client sending incomplete headers must release its connection slot.
+            with patch.object(perekin,"HEADER_TIMEOUT",0.30),patch.object(perekin,"IO_TIMEOUT",2):
+                with socket.create_connection((host,port),timeout=2) as trickle:
+                    trickle.sendall(b"GET /test-token/api/files HTTP/1.0\r\nX-Slow: ")
+                    for _ in range(5):
+                        time.sleep(0.09)
+                        try: trickle.sendall(b"x")
+                        except OSError: break
+                    try:
+                        assert trickle.recv(1)==b""
+                    except ConnectionResetError:
+                        pass
+                assert req("api/files")[0]==200
+            print("PASS — incomplete headers cannot hold a connection indefinitely")
+            # A zero total budget must reject before sending success headers.
+            (folder/"deadline.bin").write_bytes(b"deadline")
+            with patch.object(perekin,"DOWNLOAD_TIMEOUT",0):
+                assert req("download/deadline.bin")[0]==408
+            assert req("download/deadline.bin")[1]==b"deadline"
+            print("PASS — expired download stops and subsequent download succeeds")
         finally:
             server.shutdown();server.server_close();t.join(timeout=3)
 
-if __name__=="__main__":main()
+def test_crash_recovery():
+    with tempfile.TemporaryDirectory() as temp:
+        folder=Path(temp)
+        original=folder/"keep.bin"
+        original.write_bytes(b"original")
+        staging,fd=perekin.acquire_upload_storage(folder)
+        try:
+            try:
+                _,other=perekin.acquire_upload_storage(folder)
+            except BlockingIOError:
+                pass
+            else:
+                os.close(other)
+                raise AssertionError("second storage lock acquired")
+        finally:
+            os.close(fd)
+        link=staging/".upload-abcdefgh"
+        link.symlink_to(original)
+        unknown=staging/"unknown.txt"
+        unknown.write_bytes(b"keep")
+        script=("import os,sys,perekin; from pathlib import Path; "
+                "p,fd=perekin.acquire_upload_storage(Path(sys.argv[1])); "
+                "(p/'.upload-12345678').write_bytes(b'partial'); os._exit(23)")
+        child=subprocess.run([sys.executable,"-c",script,str(folder)],timeout=10)
+        assert child.returncode==23
+        assert (staging/".upload-12345678").exists()
+        _,fd=perekin.acquire_upload_storage(folder)
+        try:
+            assert not (staging/".upload-12345678").exists()
+            assert original.read_bytes()==b"original"
+            assert link.is_symlink()
+            assert unknown.read_bytes()==b"keep"
+        finally:
+            os.close(fd)
+        print("PASS — crash recovery, exclusive storage lock and preservation of unrelated files")
+
+if __name__=="__main__":
+    test_crash_recovery()
+    main()
