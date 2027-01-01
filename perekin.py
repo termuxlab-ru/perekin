@@ -155,6 +155,7 @@ MAX_FILES = 500
 MAX_ACTIVE_UPLOADS = 8
 MAX_CONNECTIONS = 32
 BODY_TIMEOUT = 120
+DOWNLOAD_TIMEOUT = 120
 IO_TIMEOUT = 30
 
 def valid_name(value):
@@ -318,7 +319,16 @@ def make_handler(folder, token, staging=None):
                         self.send_header("X-Content-Type-Options","nosniff")
                         self.send_header("Referrer-Policy","no-referrer")
                         self.end_headers()
-                        shutil.copyfileobj(f,self.wfile,64*1024)
+                        deadline=time.monotonic()+DOWNLOAD_TIMEOUT
+                        remaining=size
+                        while remaining:
+                            budget=deadline-time.monotonic()
+                            if budget<=0: raise TimeoutError("Download deadline exceeded")
+                            chunk=f.read(min(64*1024,remaining))
+                            if not chunk: break
+                            self.connection.settimeout(min(IO_TIMEOUT,budget))
+                            self.wfile.write(chunk)
+                            remaining-=len(chunk)
                     except OSError:
                         return
                 return
@@ -503,6 +513,10 @@ def main():
     if bool(args.tls_cert)!=bool(args.tls_key): parser.error("--tls-cert и --tls-key нужны вместе")
     tls=None
     if args.tls_cert:
+        shared=args.folder.resolve()
+        for credential in (args.tls_cert,args.tls_key):
+            if shared in credential.resolve().parents or credential.resolve()==shared:
+                parser.error("TLS certificate and key must be outside the shared folder")
         tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version=ssl.TLSVersion.TLSv1_2
         try: tls.load_cert_chain(str(args.tls_cert),str(args.tls_key))
