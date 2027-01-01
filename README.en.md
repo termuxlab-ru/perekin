@@ -22,3 +22,5 @@ python perekin.py --lan --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
 Use a trusted certificate with matching IP or hostname in SAN. Keep both credentials outside the shared folder and repository. Do not ignore certificate warnings. HTTP remains the default. Download verification hashes chunks but retains data for browser saving; total memory is not bounded to 1 MiB.
 
 CI [#56](https://github.com/termuxlab-ru/perekin/actions/runs/53160704331) passed all five jobs, including a 50 MiB browser transfer with byte equality and SHA-256 verification. The user reported HTTP and HTTPS transfer between two phones on an intermediate v0.1.4 build. The final revision has not been tested on physical devices. No independent security audit has been performed.
+
+[CI #67](https://github.com/termuxlab-ru/perekin/actions/runs/53161317922) passed all five jobs, including trusted HTTPS upload/download and the shared download hashing/transfer deadline. The HTTPS regression requires the OpenSSL CLI (`pkg install openssl-tool` on Termux).
