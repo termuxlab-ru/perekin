@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Интеграционный тест сервера; запускается в изолированной временной папке."""
 from http.server import ThreadingHTTPServer
+import hashlib
 import json
 import os
 from unittest.mock import patch
@@ -20,10 +21,10 @@ def main():
         host=f"http://127.0.0.1:{server.server_address[1]}/"
         base=host+"test-token/"
         def request(path, data=None, typ="application/octet-stream"):
-            return urlopen(Request(base+path,data=data,headers={"Content-Type":typ}),timeout=5)
+            return urlopen(Request(base+path,data=data,headers={"Content-Type":typ, **({"X-Content-SHA256":hashlib.sha256(data).hexdigest()} if data is not None else {})}),timeout=5)
         def expect_error(path, code, data=None, typ="application/octet-stream",root=False):
             try:
-                urlopen(Request((host if root else base)+path,data=data,headers={"Content-Type":typ}),timeout=5)
+                urlopen(Request((host if root else base)+path,data=data,headers={"Content-Type":typ, **({"X-Content-SHA256":hashlib.sha256(data).hexdigest()} if data is not None else {})}),timeout=5)
                 raise AssertionError(f"expected {code}: {path}")
             except HTTPError as e: assert e.code==code,(e.code,code,path)
         try:
@@ -32,6 +33,11 @@ def main():
             expect_error("invalid/api/files",404,root=True)
             expect_error("api/upload?name="+quote("../bad"),400,b"no")
             expect_error("api/upload?name="+quote("wrong.txt"),415,b"no","text/plain")
+            expect_missing = Request(base+"api/upload?name=missing.txt",data=b"x",headers={"Content-Type":"application/octet-stream"})
+            try:
+                urlopen(expect_missing,timeout=5)
+                raise AssertionError("missing checksum accepted")
+            except HTTPError as e: assert e.code==400
             original="Termux Lab — локальная передача.\n".encode()
             name="Пример.txt"
             path="api/upload?name="+quote(name)
