@@ -4,6 +4,9 @@ import hashlib
 import http.client
 import json
 import socket
+import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -116,4 +119,42 @@ def main():
         finally:
             server.shutdown();server.server_close();t.join(timeout=3)
 
-if __name__=="__main__":main()
+def test_crash_recovery():
+    with tempfile.TemporaryDirectory() as temp:
+        folder=Path(temp)
+        original=folder/"keep.bin"
+        original.write_bytes(b"original")
+        staging,fd=perekin.acquire_upload_storage(folder)
+        try:
+            try:
+                _,other=perekin.acquire_upload_storage(folder)
+            except BlockingIOError:
+                pass
+            else:
+                os.close(other)
+                raise AssertionError("second storage lock acquired")
+        finally:
+            os.close(fd)
+        link=staging/".upload-abcdefgh"
+        link.symlink_to(original)
+        unknown=staging/"unknown.txt"
+        unknown.write_bytes(b"keep")
+        script=("import os,sys,perekin; from pathlib import Path; "
+                "p,fd=perekin.acquire_upload_storage(Path(sys.argv[1])); "
+                "(p/'.upload-12345678').write_bytes(b'partial'); os._exit(23)")
+        child=subprocess.run([sys.executable,"-c",script,str(folder)],timeout=10)
+        assert child.returncode==23
+        assert (staging/".upload-12345678").exists()
+        _,fd=perekin.acquire_upload_storage(folder)
+        try:
+            assert not (staging/".upload-12345678").exists()
+            assert original.read_bytes()==b"original"
+            assert link.is_symlink()
+            assert unknown.read_bytes()==b"keep"
+        finally:
+            os.close(fd)
+        print("PASS — crash recovery, exclusive storage lock and preservation of unrelated files")
+
+if __name__=="__main__":
+    test_crash_recovery()
+    main()
