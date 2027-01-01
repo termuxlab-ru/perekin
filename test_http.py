@@ -75,8 +75,16 @@ def test_atomic_publication():
         else:
             raise AssertionError("existing file overwritten")
         assert target.read_bytes()==b"old"
-        for replacement in (None,):
-            with patch.object(os,"link",replacement,create=True):
+        with patch.object(os,"link",None,create=True):
+            try:
+                publish_upload(source,target)
+            except FileExistsError:
+                pass
+            else:
+                raise AssertionError("renameat2 overwrote existing file")
+            assert target.read_bytes()==b"old"
+            assert source.read_bytes()==b"new"
+            with patch("ctypes.CDLL",return_value=object()):
                 try:
                     publish_upload(source,new)
                 except OSError:
@@ -84,8 +92,8 @@ def test_atomic_publication():
                 else:
                     raise AssertionError("unsafe publication accepted")
                 assert not new.exists() and source.read_bytes()==b"new"
-        publish_upload(source,new)
-        assert new.read_bytes()==b"new"
+            publish_upload(source,new)
+            assert new.read_bytes()==b"new" and not source.exists()
     print("PASS — atomic publication, collision protection and fail-closed storage")
 
 
