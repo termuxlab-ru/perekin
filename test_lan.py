@@ -45,13 +45,13 @@ class LanTests(unittest.TestCase):
              patch('sys.argv', ['perekin.py','--lan','--port','0','--folder',folder]), \
              patch('perekin.lan_addresses', return_value=[]), \
              patch('perekin.LimitedHTTPServer.serve_forever'), \
-             contextlib.redirect_stdout(io.StringIO()) as output:
+             contextlib.redirect_stderr(io.StringIO()) as output, \
+             self.assertRaises(SystemExit) as error:
             perekin.main()
         lines=output.getvalue()
         self.assertIn('Wi-Fi IPv4 не определён',lines)
-        self.assertIn('--lan-ip ВАШ_IP',lines)
-        self.assertIn('http://127.0.0.1:',lines)
-        self.assertIn('http://WIFI_IP:',lines)
+        self.assertIn('--lan-ip',lines)
+        self.assertEqual(error.exception.code,2)
 
     def test_cli_rejects_manual_address_without_lan(self):
         with patch('sys.argv',['perekin.py','--lan-ip','192.168.1.23']), \
