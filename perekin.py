@@ -250,7 +250,7 @@ def make_handler(folder, token):
             size=int(lengths[0])
             if size<0 or size>MAX_FILE: return self.send(413,{"error":"Максимум 50 МиБ"})
             expected=self.headers.get("X-Content-SHA256")
-            if expected is not None and not re.fullmatch(r"[a-fA-F0-9]{64}",expected):
+            if expected is None or not re.fullmatch(r"[a-fA-F0-9]{64}",expected):
                 return self.send(400,{"error":"Некорректный SHA-256"})
             # Reserve name, file count and bytes atomically. Never read or write
             # to the network while holding this lock.
@@ -285,7 +285,7 @@ def make_handler(folder, token):
                         if not chunk: raise IOError("Неполная загрузка")
                         f.write(chunk);digest.update(chunk);remaining-=len(chunk)
                 actual=digest.hexdigest()
-                if expected is not None and not hmac.compare_digest(expected.lower(),actual):
+                if not hmac.compare_digest(expected.lower(),actual):
                     result=(422,{"error":"SHA-256 не совпадает"})
                 else:
                     with lock:
@@ -411,12 +411,15 @@ def main():
             parser.error("--lan-ip не назначен этому устройству; проверьте IPv4 в настройках Wi-Fi")
     args.folder.mkdir(parents=True,exist_ok=True)
     token=secrets.token_urlsafe(24)
-    host="0.0.0.0" if args.lan else "127.0.0.1"
+    addresses = [("вручную", args.lan_ip)] if args.lan_ip else (lan_addresses() if args.lan else [])
+    if args.lan and not addresses:
+        parser.error("Wi-Fi IPv4 не определён; укажите --lan-ip")
+    host = addresses[0][1] if args.lan else "127.0.0.1"
     server=LimitedHTTPServer((host,args.port),make_handler(args.folder.resolve(),token))
     actual_port=server.server_address[1]
-    print(f"Перекинь • Termux Lab\nПапка: {args.folder.resolve()}\nЛокально: http://127.0.0.1:{actual_port}/{token}/",flush=True)
+    print(f"Перекинь • Termux Lab\nПапка: {args.folder.resolve()}\nСсылка: http://{host}:{actual_port}/{token}/",flush=True)
     if args.lan:
-        addresses=[("вручную",args.lan_ip)] if args.lan_ip else lan_addresses()
+        addresses=addresses[:1]
         for name,value in addresses:
             label=interface_kind(name) or "LAN"
             print(f"{label} ({name}): http://{value}:{actual_port}/{token}/",flush=True)
