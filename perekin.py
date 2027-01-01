@@ -159,7 +159,29 @@ def publish_upload(tmp, target):
 HEADER_TIMEOUT = 10.0
 
 
-def make_handler(folder, token):
+def acquire_upload_storage(folder):
+    """Lock a private staging directory before removing abandoned uploads."""
+    import fcntl
+    staging = folder / ".perekin-staging-v1"
+    staging.mkdir(mode=0o700, exist_ok=True)
+    if staging.is_symlink() or not staging.is_dir():
+        raise OSError("Invalid staging directory")
+    fd = os.open(staging / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for entry in staging.iterdir():
+            if re.fullmatch(r"\.upload-[a-z0-9_]{8}", entry.name) and not entry.is_symlink() and entry.is_file():
+                entry.unlink()
+        return staging, fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def make_handler(folder, token, staging=None):
+    if staging is None:
+        staging = folder
+
     lock = threading.Lock()
     reserved = {}  # name -> declared size; accounts for unpublished uploads
     class Handler(BaseHTTPRequestHandler):
@@ -302,7 +324,7 @@ def make_handler(folder, token):
             try:
                 digest=hashlib.sha256()
                 deadline=time.monotonic()+BODY_TIMEOUT
-                with tempfile.NamedTemporaryFile(dir=folder,prefix=".upload-",delete=False) as f:
+                with tempfile.NamedTemporaryFile(dir=staging,prefix=".upload-",delete=False) as f:
                     tmp=Path(f.name);remaining=size
                     while remaining:
                         budget=deadline-time.monotonic()
@@ -462,7 +484,14 @@ def main():
     if args.lan and not addresses:
         parser.error("Wi-Fi IPv4 не определён; укажите --lan-ip")
     host = addresses[0][1] if args.lan else "127.0.0.1"
-    server=LimitedHTTPServer((host,args.port),make_handler(args.folder.resolve(),token),tls_context=tls)
+    try: staging, storage_fd = acquire_upload_storage(args.folder.resolve())
+    except (OSError, ImportError) as exc: parser.error(f"Хранилище загрузок: {exc}")
+    try:
+        server=LimitedHTTPServer((host,args.port),make_handler(args.folder.resolve(),token,staging),tls_context=tls)
+        server.daemon_threads=False
+    except BaseException:
+        os.close(storage_fd)
+        raise
     actual_port=server.server_address[1]
     print(f"Перекинь • Termux Lab\nПапка: {args.folder.resolve()}\nСсылка: {scheme}://{host}:{actual_port}/{token}/",flush=True)
     if args.lan:
@@ -481,7 +510,9 @@ def main():
     print("Остановить: Ctrl+C. После нового запуска ссылка изменится.",flush=True)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
-    finally: server.server_close()
+    finally:
+        try: server.server_close()
+        finally: os.close(storage_fd)
 
 if __name__=="__main__":
     main()
