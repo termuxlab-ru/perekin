@@ -155,6 +155,9 @@ def publish_upload(tmp, target):
         raise
 
 
+HEADER_TIMEOUT = 10.0
+
+
 def make_handler(folder, token):
     lock = threading.Lock()
     reserved = {}  # name -> declared size; accounts for unpublished uploads
@@ -163,6 +166,30 @@ def make_handler(folder, token):
         def setup(self):
             super().setup()
             self.connection.settimeout(IO_TIMEOUT)
+        def handle_one_request(self):
+            # A socket idle timeout alone does not bound a trickling header.
+            # Shut down the connection if the entire header phase exceeds its budget.
+            done = threading.Event()
+            def expire():
+                if not done.is_set():
+                    try: self.connection.shutdown(socket.SHUT_RDWR)
+                    except OSError: pass
+            timer = threading.Timer(HEADER_TIMEOUT, expire)
+            timer.daemon = True
+            self._header_done = done
+            timer.start()
+            try:
+                super().handle_one_request()
+            finally:
+                done.set()
+                timer.cancel()
+
+        def parse_request(self):
+            try:
+                return super().parse_request()
+            finally:
+                self._header_done.set()
+
         def log_message(self, fmt, *args):
             pass  # Не выводить приватную ссылку в журнал.
         def send(self, code, payload, typ="application/json; charset=utf-8", extra=()):
