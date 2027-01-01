@@ -21,3 +21,20 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python test_http.py
+      - run: python test_concurrency.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node test_sha256.js
+  browser:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'playwright>=1.50,<2'
+      - run: python -m playwright install --with-deps chromium
+      - run: python test_browser.py

@@ -3,6 +3,9 @@
 import argparse
 import errno
 import hmac
+import hashlib
+import re
+import time
 import json
 import os
 import secrets
@@ -23,12 +26,12 @@ main{width:min(730px,100%);margin:auto;padding:28px 20px 36px}header{display:fle
 .brand{font-size:15px;letter-spacing:.04em;font-weight:800;display:flex;gap:10px;align-items:center}.logo{background:#b4fa7e;color:#152019;border-radius:12px;padding:8px;font-size:19px;line-height:1}.pill{font-size:12px;color:#b4fa7e;display:flex;align-items:center;gap:7px}.dot{width:7px;height:7px;border-radius:9px;background:#b4fa7e;box-shadow:0 0 14px #b4fa7e}
 h1{font-size:clamp(42px,8vw,68px);letter-spacing:-.07em;margin:0 0 8px;line-height:.98}h1 em{font-style:normal;color:#b4fa7e}p{color:#a5b9b1;line-height:1.55;margin:9px 0 24px;font-size:15px}h2{font-size:18px;margin:0}
 .drop{width:100%;border:1.5px dashed #648470;background:#182823;border-radius:20px;min-height:180px;padding:24px;display:grid;place-items:center;text-align:center;cursor:pointer;transition:background .15s}.drop:hover,.drop.over{background:#244534;border-color:#b4fa7e}.upload-icon{font-size:30px;background:#b4fa7e;color:#152019;border-radius:13px;width:50px;height:50px;display:grid;place-items:center;margin:auto auto 12px}.drop strong{font-size:18px}.drop small{display:block;color:#a8bcb2;margin-top:8px}
-.status{min-height:26px;margin:12px 0 19px;font-size:14px;color:#b4fa7e}.status.bad{color:#ffb5a9}.section{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.count{font-size:13px;color:#a8bcb2}.files{display:grid;gap:8px}.file{border:1px solid #334744;background:#192321;padding:13px 15px;min-height:65px;border-radius:13px;display:flex;align-items:center;gap:13px}.file .icon{width:36px;height:36px;border-radius:9px;background:#2c4035;display:grid;place-items:center;color:#b4fa7e;font-weight:bold}.name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:650;font-size:14px}.meta{color:#a8bcb2;font-size:12px;margin-top:3px}.details{flex:1;min-width:0}a.download{background:#b4fa7e;border-radius:10px;color:#152019;text-decoration:none;font-size:13px;font-weight:800;padding:11px 15px}a.download:hover{background:#d6ffb5}.empty{padding:18px;color:#a8bcb2;text-align:center;border:1px solid #334744;border-radius:13px}
+.status{min-height:26px;margin:12px 0 19px;font-size:14px;color:#b4fa7e}.status.bad{color:#ffb5a9}.section{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px}.count{font-size:13px;color:#a8bcb2}.files{display:grid;gap:8px}.file{border:1px solid #334744;background:#192321;padding:13px 15px;min-height:65px;border-radius:13px;display:flex;align-items:center;gap:13px}.file .icon{width:36px;height:36px;border-radius:9px;background:#2c4035;display:grid;place-items:center;color:#b4fa7e;font-weight:bold}.name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:650;font-size:14px}.meta{color:#a8bcb2;font-size:12px;margin-top:3px}.hash{font-size:11px;overflow-wrap:anywhere;user-select:all;color:#a8bcb2;margin-top:4px}.details{flex:1;min-width:0}a.download{background:#b4fa7e;border-radius:10px;color:#152019;text-decoration:none;font-size:13px;font-weight:800;padding:11px 15px}a.download:hover{background:#d6ffb5}.empty{padding:18px;color:#a8bcb2;text-align:center;border:1px solid #334744;border-radius:13px}
 footer{font-size:12px;color:#a8bcb2;margin-top:25px;line-height:1.6}button{font:inherit;color:inherit;background:transparent;border:0;padding:0}
 </style></head>
 <body><main><header><div class="brand"><span class="logo">↔</span> TERMUX LAB</div><div class="pill"><span class="dot"></span> Локальная сессия</div></header>
 <h1>Пере<em>кинь.</em></h1><p>Обменивайтесь файлами в одной сети Wi-Fi. Без облака и аккаунтов.</p>
-<button type="button" class="drop" id="drop"><span><span class="upload-icon">↑</span><strong>Выберите или перетащите файл</strong><small>До 50 МиБ на файл • хранится на устройстве-сервере</small></span></button>
+<button type="button" class="drop" id="drop"><span><span class="upload-icon">↑</span><strong>Выберите или перетащите файл</strong><small>До 50 МиБ на файл • проверка SHA-256</small></span></button>
 <input type="file" id="picker" hidden multiple><div class="status" id="status" role="status" aria-live="polite"></div>
 <div class="section"><h2>Файлы для обмена</h2><span class="count" id="count"></span></div><div class="files" id="files"></div>
 <footer>Ссылка действует, пока работает сервер. Используйте только свою доверенную локальную сеть: соединение HTTP не шифруется.</footer></main>
@@ -36,16 +39,78 @@ footer{font-size:12px;color:#a8bcb2;margin-top:25px;line-height:1.6}button{font:
 const status=document.querySelector('#status'), picker=document.querySelector('#picker'),drop=document.querySelector('#drop'),files=document.querySelector('#files');
 const base=location.pathname.endsWith('/')?location.pathname:location.pathname+'/';
 let busy=false;
+const hashes=new Map();
+// SHA-256 fallback for plain HTTP LAN addresses, where Web Crypto may not be
+// available. Constants and operations follow FIPS 180-4; no external libraries.
+function sha256Fallback(input){
+  const k=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
+  const h=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
+  const bytes=new Uint8Array(input), whole=Math.floor(bytes.length/64)*64;
+  const tail=new Uint8Array(bytes.length-whole<56?64:128);tail.set(bytes.subarray(whole));tail[bytes.length-whole]=128;
+  const len=bytes.length*8, tv=new DataView(tail.buffer);tv.setUint32(tail.length-8,Math.floor(len/4294967296));tv.setUint32(tail.length-4,len>>>0);
+  const w=new Uint32Array(64), rotr=(x,n)=>(x>>>n)|(x<<(32-n));
+  function block(b,off){
+    for(let i=0;i<16;i++){const j=off+4*i;w[i]=(b[j]<<24)|(b[j+1]<<16)|(b[j+2]<<8)|b[j+3]}
+    for(let i=16;i<64;i++){const a=w[i-15],z=w[i-2];w[i]=(w[i-16]+(rotr(a,7)^rotr(a,18)^(a>>>3))+w[i-7]+(rotr(z,17)^rotr(z,19)^(z>>>10)))>>>0}
+    let [a,b0,c,d,e,f,g,j]=h;
+    for(let i=0;i<64;i++){const t1=(j+(rotr(e,6)^rotr(e,11)^rotr(e,25))+((e&f)^(~e&g))+k[i]+w[i])>>>0,t2=((rotr(a,2)^rotr(a,13)^rotr(a,22))+((a&b0)^(a&c)^(b0&c)))>>>0;j=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b0;b0=a;a=(t1+t2)>>>0}
+    h[0]+=a;h[1]+=b0;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=j;
+  }
+  for(let i=0;i<whole;i+=64)block(bytes,i);
+  for(let i=0;i<tail.length;i+=64)block(tail,i);
+  return Array.from(h,x=>x.toString(16).padStart(8,'0')).join('');
+}
+async function sha256(buffer){
+  if(window.crypto&&window.crypto.subtle){
+    const hash=await window.crypto.subtle.digest('SHA-256',buffer);
+    return Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
+  }
+  return sha256Fallback(buffer);
+}
 function setStatus(s,bad=false){status.textContent=s;status.classList.toggle('bad',bad)}
 function format(n){return n<1024?n+' Б':n<1048576?(n/1024).toFixed(1)+' КиБ':(n/1048576).toFixed(1)+' МиБ'}
-async function refresh(){try{const r=await fetch(base+'api/files',{cache:'no-store'});if(!r.ok)throw Error('Сервер недоступен');const list=await r.json();files.replaceChildren();document.querySelector('#count').textContent=list.length+' шт.';if(!list.length){const e=document.createElement('div');e.className='empty';e.textContent='Пока пусто. Добавьте первый файл.';files.append(e)}for(const item of list){const row=document.createElement('div');row.className='file'; const ic=document.createElement('div');ic.className='icon';ic.textContent='↓';const details=document.createElement('div');details.className='details';const name=document.createElement('div');name.className='name';name.textContent=item.name;const meta=document.createElement('div');meta.className='meta';meta.textContent=format(item.size);details.append(name,meta);const a=document.createElement('a');a.className='download';a.textContent='Скачать';a.href=base+'download/'+encodeURIComponent(item.name);row.append(ic,details,a);files.append(row)}}catch(e){setStatus(e.message,true)}}
-async function upload(items){if(busy)return;busy=true;drop.disabled=true;const errors=[];let ok=0;try{for(const file of items){if(file.size>52428800){errors.push(file.name+': больше 50 МиБ');continue}setStatus('Передача: '+file.name);try{const r=await fetch(base+'api/upload?name='+encodeURIComponent(file.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file});const data=await r.json();if(!r.ok)throw Error(data.error||'Ошибка передачи');ok++}catch(e){errors.push(file.name+': '+e.message)}}await refresh();setStatus(errors.length?('Загружено: '+ok+'. '+errors.join('; ')):('✓ Файлов передано: '+ok),!!errors.length)}finally{busy=false;drop.disabled=false;picker.value=''}}
+async function refresh(){try{const r=await fetch(base+'api/files',{cache:'no-store'});if(!r.ok)throw Error('Сервер недоступен');const list=await r.json();files.replaceChildren();document.querySelector('#count').textContent=list.length+' шт.';if(!list.length){const e=document.createElement('div');e.className='empty';e.textContent='Пока пусто. Добавьте первый файл.';files.append(e)}for(const item of list){const row=document.createElement('div');row.className='file'; const ic=document.createElement('div');ic.className='icon';ic.textContent='↓';const details=document.createElement('div');details.className='details';const name=document.createElement('div');name.className='name';name.textContent=item.name;const meta=document.createElement('div');meta.className='meta';meta.textContent=format(item.size);details.append(name,meta);if(hashes.has(item.name)){const hash=document.createElement('div');hash.className='hash';hash.textContent='SHA-256: '+hashes.get(item.name);details.append(hash)}const a=document.createElement('a');a.className='download';a.textContent='Скачать';a.href=base+'download/'+encodeURIComponent(item.name);if(item.size<=52428800){a.onclick=e=>{e.preventDefault();download(item,a.href)}}row.append(ic,details,a);files.append(row)}}catch(e){setStatus(e.message,true)}}
+async function download(item,url){
+  if(busy)return;busy=true;drop.disabled=true;
+  try{
+    setStatus('Скачивание и проверка: '+item.name);
+    const r=await fetch(url,{cache:'no-store'});if(!r.ok)throw Error('Ошибка скачивания');
+    const expected=r.headers.get('X-Content-SHA256');if(!expected||!(/^[a-f0-9]{64}$/.test(expected)))throw Error('Сервер не вернул SHA-256');
+    const bytes=await r.arrayBuffer(),computed=await sha256(bytes);
+    if(bytes.byteLength!==item.size||computed!==expected||(hashes.has(item.name)&&hashes.get(item.name)!==computed))throw Error('SHA-256 или размер не совпадает; файл не сохранён');
+    hashes.set(item.name,computed);
+    const objectUrl=URL.createObjectURL(new Blob([bytes],{type:'application/octet-stream'}));
+    const a=document.createElement('a');a.href=objectUrl;a.download=item.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(objectUrl),30000);
+    await refresh();setStatus('✓ SHA-256 совпадает. Сравните с хешем исходника на отправителе.');
+  }catch(e){setStatus(e.message,true)}finally{busy=false;drop.disabled=false}
+}
+async function upload(items){
+  if(busy)return;busy=true;drop.disabled=true;const errors=[];let ok=0;
+  try{
+    for(const file of items){
+      if(file.size>52428800){errors.push(file.name+': больше 50 МиБ');continue}
+      setStatus('SHA-256 и передача: '+file.name);
+      try{
+        const expected=await sha256(await file.arrayBuffer());
+        const r=await fetch(base+'api/upload?name='+encodeURIComponent(file.name),{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Content-SHA256':expected},body:file});
+        const data=await r.json();if(!r.ok)throw Error(data.error||'Ошибка передачи');
+        if(data.sha256!==expected||data.size!==file.size)throw Error('Сервер не подтвердил SHA-256');
+        hashes.set(file.name,expected);ok++;
+      }catch(e){errors.push(file.name+': '+e.message)}
+    }
+    await refresh();setStatus(errors.length?('Проверено: '+ok+'. '+errors.join('; ')):('✓ Файлов передано и проверено SHA-256: '+ok),!!errors.length);
+  }finally{busy=false;drop.disabled=false;picker.value=''}
+}
 drop.onclick=()=>picker.click();picker.onchange=()=>upload([...picker.files]);drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragleave=()=>drop.classList.remove('over');drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');upload([...e.dataTransfer.files])};refresh();setInterval(()=>{if(!busy)refresh()},3500);
 </script></body></html>"""
 
 MAX_FILE = 50 * 1024 * 1024
 MAX_TOTAL = 250 * 1024 * 1024
 MAX_FILES = 500
+MAX_ACTIVE_UPLOADS = 8
+MAX_CONNECTIONS = 32
+BODY_TIMEOUT = 120
+IO_TIMEOUT = 30
 
 def valid_name(value):
     return (value and value not in (".", "..") and not value.startswith(".") and
@@ -62,8 +127,8 @@ def list_files(folder):
 def publish_upload(tmp, target):
     """Publish a complete file without replacing an existing name.
 
-    Caller holds the session lock. The private directory must not be changed
-    by other processes during publication.
+    Caller holds the short publication lock. The private directory must not
+    be changed by other processes during publication.
     """
     link = getattr(os, "link", None)
     if link is not None:
@@ -88,11 +153,12 @@ def publish_upload(tmp, target):
 
 def make_handler(folder, token):
     lock = threading.Lock()
+    reserved = {}  # name -> declared size; accounts for unpublished uploads
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"
         def setup(self):
             super().setup()
-            self.connection.settimeout(30)
+            self.connection.settimeout(IO_TIMEOUT)
         def log_message(self, fmt, *args):
             pass  # Не выводить приватную ссылку в журнал.
         def send(self, code, payload, typ="application/json; charset=utf-8", extra=()):
@@ -109,8 +175,11 @@ def make_handler(folder, token):
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
             for k,v in extra: self.send_header(k,v)
-            self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.end_headers()
+                self.wfile.write(payload)
+            except OSError:
+                pass
         def route(self):
             u=urlsplit(self.path)
             parts=u.path.split("/",2)
@@ -132,23 +201,35 @@ def make_handler(folder, token):
                 if not valid_name(name): return self.send(404,{"error":"Нет файла"})
                 path=folder/name
                 try:
-                    # Do not open a temporary reservation during publication.
+                    # Only the open is synchronized; hash and network I/O are not.
                     with lock:
                         if path.is_symlink() or not path.is_file(): raise OSError()
                         stream=open(path,"rb")
-                    with stream as f:
+                except OSError:
+                    return self.send(404,{"error":"Нет файла"})
+                with stream as f:
+                    try:
+                        size=os.fstat(f.fileno()).st_size
+                        digest=hashlib.sha256()
+                        for chunk in iter(lambda: f.read(64*1024),b""):
+                            digest.update(chunk)
+                        f.seek(0)
+                    except OSError:
+                        return self.send(500,{"error":"Не удалось прочитать файл"})
+                    # Once headers start, a failed transfer must not append a second response.
+                    try:
                         self.send_response(200)
                         self.send_header("Content-Type","application/octet-stream")
                         self.send_header("Content-Disposition","attachment; filename*=UTF-8''"+quote(name,safe=""))
-                        self.send_header("Content-Length",str(os.fstat(f.fileno()).st_size))
+                        self.send_header("Content-Length",str(size))
+                        self.send_header("X-Content-SHA256",digest.hexdigest())
                         self.send_header("Cache-Control","no-store")
                         self.send_header("X-Content-Type-Options","nosniff")
                         self.send_header("Referrer-Policy","no-referrer")
                         self.end_headers()
                         shutil.copyfileobj(f,self.wfile,64*1024)
-                except (BrokenPipeError, ConnectionResetError): return
-                except OSError:
-                    self.send(404,{"error":"Нет файла"})
+                    except OSError:
+                        return
                 return
             return self.send(404,{"error":"Нет такого адреса"})
         def do_POST(self):
@@ -159,30 +240,91 @@ def make_handler(folder, token):
             from urllib.parse import parse_qs
             name=parse_qs(u.query).get("name",[""])[0]
             if not valid_name(name): return self.send(400,{"error":"Недопустимое имя файла"})
-            try: size=int(self.headers.get("Content-Length",""))
-            except ValueError: return self.send(411,{"error":"Не указан размер"})
+            lengths=self.headers.get_all("Content-Length",[])
+            if len(lengths)!=1 or not re.fullmatch(r"[0-9]{1,10}",lengths[0]):
+                return self.send(411,{"error":"Не указан корректный размер"})
+            size=int(lengths[0])
             if size<0 or size>MAX_FILE: return self.send(413,{"error":"Максимум 50 МиБ"})
+            expected=self.headers.get("X-Content-SHA256")
+            if expected is not None and not re.fullmatch(r"[a-fA-F0-9]{64}",expected):
+                return self.send(400,{"error":"Некорректный SHA-256"})
+            # Reserve name, file count and bytes atomically. Never read or write
+            # to the network while holding this lock.
+            failure=None
             with lock:
                 existing=list_files(folder)
-                if len(existing)>=MAX_FILES or sum(x["size"] for x in existing)+size>MAX_TOTAL:
-                    return self.send(507,{"error":"Лимит папки 250 МиБ или 500 файлов"})
-                if (folder/name).exists() or (folder/name).is_symlink():
-                    return self.send(409,{"error":"Файл с таким именем уже есть"})
-                tmp=None
+                if name in reserved or (folder/name).exists() or (folder/name).is_symlink():
+                    failure=(409,{"error":"Файл с таким именем уже есть или загружается"})
+                elif len(reserved)>=MAX_ACTIVE_UPLOADS:
+                    failure=(503,{"error":"Слишком много одновременных загрузок"})
+                elif (len(existing)+len(reserved)>=MAX_FILES or
+                      sum(x["size"] for x in existing)+sum(reserved.values())+size>MAX_TOTAL):
+                    failure=(507,{"error":"Лимит папки 250 МиБ или 500 файлов"})
+                else:
+                    reserved[name]=size
+            if failure: return self.send(*failure)
+
+            tmp=None
+            published=False
+            result=None
+            try:
+                digest=hashlib.sha256()
+                deadline=time.monotonic()+BODY_TIMEOUT
+                with tempfile.NamedTemporaryFile(dir=folder,prefix=".upload-",delete=False) as f:
+                    tmp=Path(f.name);remaining=size
+                    while remaining:
+                        budget=deadline-time.monotonic()
+                        if budget<=0: raise TimeoutError("Upload deadline exceeded")
+                        self.connection.settimeout(min(IO_TIMEOUT,budget))
+                        # read1 does not wait to fill the whole requested buffer.
+                        chunk=self.rfile.read1(min(remaining,64*1024))
+                        if not chunk: raise IOError("Неполная загрузка")
+                        f.write(chunk);digest.update(chunk);remaining-=len(chunk)
+                actual=digest.hexdigest()
+                if expected is not None and not hmac.compare_digest(expected.lower(),actual):
+                    result=(422,{"error":"SHA-256 не совпадает"})
+                else:
+                    with lock:
+                        publish_upload(tmp,folder/name)
+                        reserved.pop(name,None)
+                        published=True
+                    result=(201,{"name":name,"size":size,"sha256":actual})
+            except FileExistsError: result=(409,{"error":"Файл уже существует"})
+            except TimeoutError: result=(408,{"error":"Превышено время загрузки"})
+            except OSError: result=(400,{"error":"Не удалось записать файл"})
+            finally:
                 try:
-                    with tempfile.NamedTemporaryFile(dir=folder,prefix=".upload-",delete=False) as f:
-                        tmp=Path(f.name);remaining=size
-                        while remaining:
-                            chunk=self.rfile.read(min(remaining,64*1024))
-                            if not chunk: raise IOError("Неполная загрузка")
-                            f.write(chunk);remaining-=len(chunk)
-                    publish_upload(tmp,folder/name)
-                except FileExistsError: return self.send(409,{"error":"Файл уже существует"})
-                except (OSError,TimeoutError): return self.send(400,{"error":"Не удалось записать файл"})
-                finally:
                     if tmp is not None: tmp.unlink(missing_ok=True)
-            return self.send(201,{"name":name,"size":size})
+                finally:
+                    if not published:
+                        with lock: reserved.pop(name,None)
+                    self.connection.settimeout(IO_TIMEOUT)
+            return self.send(*result)
+
     return Handler
+
+class LimitedHTTPServer(ThreadingHTTPServer):
+    """Bound handler threads; close excess connections without queueing work."""
+    def __init__(self,*args,**kwargs):
+        self.slots=threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args,**kwargs)
+
+    def process_request(self,request,address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request,address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self,request,address):
+        try:
+            super().process_request_thread(request,address)
+        finally:
+            self.slots.release()
+
 
 def lan_ip():
     try:
@@ -202,7 +344,7 @@ def main():
     args.folder.mkdir(parents=True,exist_ok=True)
     token=secrets.token_urlsafe(24)
     host="0.0.0.0" if args.lan else "127.0.0.1"
-    server=ThreadingHTTPServer((host,args.port),make_handler(args.folder.resolve(),token))
+    server=LimitedHTTPServer((host,args.port),make_handler(args.folder.resolve(),token))
     actual_port=server.server_address[1]
     print(f"Перекинь • Termux Lab\nПапка: {args.folder.resolve()}\nЛокально: http://127.0.0.1:{actual_port}/{token}/",flush=True)
     if args.lan:
@@ -214,3 +356,4 @@ def main():
 
 if __name__=="__main__":
     main()
+
