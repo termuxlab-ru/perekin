@@ -47,12 +47,9 @@ let busy=false;
 const hashes=new Map();
 // SHA-256 fallback for plain HTTP LAN addresses, where Web Crypto may not be
 // available. Constants and operations follow FIPS 180-4; no external libraries.
-function sha256Fallback(input){
+function sha256State(){
   const k=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
   const h=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]);
-  const bytes=new Uint8Array(input), whole=Math.floor(bytes.length/64)*64;
-  const tail=new Uint8Array(bytes.length-whole<56?64:128);tail.set(bytes.subarray(whole));tail[bytes.length-whole]=128;
-  const len=bytes.length*8, tv=new DataView(tail.buffer);tv.setUint32(tail.length-8,Math.floor(len/4294967296));tv.setUint32(tail.length-4,len>>>0);
   const w=new Uint32Array(64), rotr=(x,n)=>(x>>>n)|(x<<(32-n));
   function block(b,off){
     for(let i=0;i<16;i++){const j=off+4*i;w[i]=(b[j]<<24)|(b[j+1]<<16)|(b[j+2]<<8)|b[j+3]}
@@ -61,9 +58,41 @@ function sha256Fallback(input){
     for(let i=0;i<64;i++){const t1=(j+(rotr(e,6)^rotr(e,11)^rotr(e,25))+((e&f)^(~e&g))+k[i]+w[i])>>>0,t2=((rotr(a,2)^rotr(a,13)^rotr(a,22))+((a&b0)^(a&c)^(b0&c)))>>>0;j=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b0;b0=a;a=(t1+t2)>>>0}
     h[0]+=a;h[1]+=b0;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=j;
   }
-  for(let i=0;i<whole;i+=64)block(bytes,i);
-  for(let i=0;i<tail.length;i+=64)block(tail,i);
-  return Array.from(h,x=>x.toString(16).padStart(8,'0')).join('');
+  let total=0, used=0;
+  const pending=new Uint8Array(64);
+  return {
+    update(input){
+      const bytes=new Uint8Array(input);total+=bytes.length;
+      let i=0;
+      if(used){
+        const n=Math.min(64-used,bytes.length);
+        pending.set(bytes.subarray(0,n),used);used+=n;i=n;
+        if(used===64){block(pending,0);used=0}
+      }
+      for(;i+64<=bytes.length;i+=64)block(bytes,i);
+      if(i<bytes.length){pending.set(bytes.subarray(i),0);used=bytes.length-i}
+    },
+    finish(){
+      const tail=new Uint8Array(used<56?64:128);
+      tail.set(pending.subarray(0,used));tail[used]=128;
+      const len=total*8,tv=new DataView(tail.buffer);
+      tv.setUint32(tail.length-8,Math.floor(len/4294967296));
+      tv.setUint32(tail.length-4,len>>>0);
+      for(let i=0;i<tail.length;i+=64)block(tail,i);
+      return Array.from(h,x=>x.toString(16).padStart(8,'0')).join('');
+    }
+  };
+}
+function sha256Fallback(input){
+  const state=sha256State();state.update(input);return state.finish();
+}
+async function sha256File(file){
+  const state=sha256State(),chunk=1024*1024;
+  for(let i=0;i<file.size;i+=chunk){
+    state.update(await file.slice(i,i+chunk).arrayBuffer());
+    await new Promise(resolve=>setTimeout(resolve,0));
+  }
+  return state.finish();
 }
 async function sha256(buffer){
   if(window.crypto&&window.crypto.subtle){
@@ -96,7 +125,7 @@ async function upload(items){
       if(file.size>52428800){errors.push(file.name+': больше 50 МиБ');continue}
       setStatus('SHA-256 и передача: '+file.name);
       try{
-        const expected=await sha256(await file.arrayBuffer());
+        const expected=await sha256File(file);
         const r=await fetch(base+'api/upload?name='+encodeURIComponent(file.name),{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Content-SHA256':expected},body:file});
         const data=await r.json();if(!r.ok)throw Error(data.error||'Ошибка передачи');
         if(data.sha256!==expected||data.size!==file.size)throw Error('Сервер не подтвердил SHA-256');
