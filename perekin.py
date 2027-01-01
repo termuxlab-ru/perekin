@@ -302,9 +302,18 @@ def make_handler(folder, token, staging=None):
                 with stream as f:
                     try:
                         size=os.fstat(f.fileno()).st_size
+                        deadline=time.monotonic()+DOWNLOAD_TIMEOUT
                         digest=hashlib.sha256()
-                        for chunk in iter(lambda: f.read(64*1024),b""):
+                        remaining=size
+                        while remaining:
+                            if time.monotonic()>=deadline:
+                                return self.send(408,{"error":"Превышено время скачивания"})
+                            chunk=f.read(min(64*1024,remaining))
+                            if not chunk: raise OSError("File changed during hashing")
                             digest.update(chunk)
+                            remaining-=len(chunk)
+                        if time.monotonic()>=deadline:
+                            return self.send(408,{"error":"Превышено время скачивания"})
                         f.seek(0)
                     except OSError:
                         return self.send(500,{"error":"Не удалось прочитать файл"})
@@ -318,8 +327,8 @@ def make_handler(folder, token, staging=None):
                         self.send_header("Cache-Control","no-store")
                         self.send_header("X-Content-Type-Options","nosniff")
                         self.send_header("Referrer-Policy","no-referrer")
+                        self.connection.settimeout(min(IO_TIMEOUT,max(0.001,deadline-time.monotonic())))
                         self.end_headers()
-                        deadline=time.monotonic()+DOWNLOAD_TIMEOUT
                         remaining=size
                         while remaining:
                             budget=deadline-time.monotonic()
