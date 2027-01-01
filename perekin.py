@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Перекинь — локальный обмен файлами. Python 3.9+, стандартная библиотека."""
 import argparse
+import errno
 import hmac
 import json
 import os
@@ -58,6 +59,33 @@ def list_files(folder):
             result.append({"name": p.name, "size": p.stat().st_size})
     return result
 
+def publish_upload(tmp, target):
+    """Publish a complete file without replacing an existing name.
+
+    Caller holds the session lock. The private directory must not be changed
+    by other processes during publication.
+    """
+    link = getattr(os, "link", None)
+    if link is not None:
+        try:
+            link(tmp, target)
+            return
+        except NotImplementedError:
+            pass
+        except OSError as exc:
+            if exc.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EPERM, errno.EXDEV):
+                raise
+    # Android Python can omit os.link. Reserve the destination exclusively,
+    # then atomically replace our own reservation with the completed upload.
+    fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.close(fd)
+        os.replace(tmp, target)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+
+
 def make_handler(folder, token):
     lock = threading.Lock()
     class Handler(BaseHTTPRequestHandler):
@@ -104,8 +132,11 @@ def make_handler(folder, token):
                 if not valid_name(name): return self.send(404,{"error":"Нет файла"})
                 path=folder/name
                 try:
-                    if path.is_symlink() or not path.is_file(): raise OSError()
-                    with open(path,"rb") as f:
+                    # Do not open a temporary reservation during publication.
+                    with lock:
+                        if path.is_symlink() or not path.is_file(): raise OSError()
+                        stream=open(path,"rb")
+                    with stream as f:
                         self.send_response(200)
                         self.send_header("Content-Type","application/octet-stream")
                         self.send_header("Content-Disposition","attachment; filename*=UTF-8''"+quote(name,safe=""))
@@ -145,8 +176,7 @@ def make_handler(folder, token):
                             chunk=self.rfile.read(min(remaining,64*1024))
                             if not chunk: raise IOError("Неполная загрузка")
                             f.write(chunk);remaining-=len(chunk)
-                    # Atomic no-overwrite publication; hard links supported in Termux private storage.
-                    os.link(tmp,folder/name)
+                    publish_upload(tmp,folder/name)
                 except FileExistsError: return self.send(409,{"error":"Файл уже существует"})
                 except (OSError,TimeoutError): return self.send(400,{"error":"Не удалось записать файл"})
                 finally:

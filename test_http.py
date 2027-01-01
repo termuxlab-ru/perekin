@@ -2,13 +2,15 @@
 """Интеграционный тест сервера; запускается в изолированной временной папке."""
 from http.server import ThreadingHTTPServer
 import json
+import os
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import threading
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
-from perekin import make_handler
+from perekin import make_handler, publish_upload
 
 def main():
     with tempfile.TemporaryDirectory() as temp:
@@ -52,4 +54,32 @@ def main():
             print("PASS — upload/download exact bytes, file listing, empty file, invalid token, path traversal, overwrite, type rejection, hidden file and symlink protection.")
         finally:
             server.shutdown();server.server_close();t.join(timeout=3)
-if __name__=="__main__": main()
+def test_fallback():
+    with tempfile.TemporaryDirectory() as temp:
+        folder=Path(temp)
+        source=folder/".upload"
+        target=folder/"existing"
+        source.write_bytes(b"new")
+        target.write_bytes(b"old")
+        with patch.object(os,"link",None,create=True):
+            try:
+                publish_upload(source,target)
+                raise AssertionError("existing file overwritten")
+            except FileExistsError:
+                assert target.read_bytes()==b"old" and source.read_bytes()==b"new"
+            new=folder/"new"
+            with patch.object(os,"replace",side_effect=OSError("simulated failure")):
+                try:
+                    publish_upload(source,new)
+                    raise AssertionError("expected failed publication")
+                except OSError:
+                    assert not new.exists() and source.read_bytes()==b"new"
+            publish_upload(source,new)
+            assert new.read_bytes()==b"new" and not source.exists()
+            main()
+    print("PASS — Android-compatible publication without os.link, collision and cleanup.")
+
+
+if __name__=="__main__":
+    main()
+    test_fallback()
